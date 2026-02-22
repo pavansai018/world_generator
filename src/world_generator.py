@@ -42,6 +42,21 @@ def dist_point_to_segment(px, py, x1, y1, x2, y2):
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
+def compute_crop_bbox(segments, canvas_w, canvas_h, margin_px=60):
+    xs = []
+    ys = []
+    for (x1, y1, x2, y2) in segments:
+        xs += [x1, x2]
+        ys += [y1, y2]
+
+    min_x = max(0, min(xs) - margin_px)
+    max_x = min(canvas_w - 1, max(xs) + margin_px)
+    min_y = max(0, min(ys) - margin_px)
+    max_y = min(canvas_h - 1, max(ys) + margin_px)
+
+    crop_w = max_x - min_x + 1
+    crop_h = max_y - min_y + 1
+    return min_x, min_y, crop_w, crop_h
 
 # ----------------------------
 # Rasterization (segments -> occupancy grid)
@@ -87,7 +102,15 @@ def segments_to_occupancy(segments, w, h, thickness_px):
         draw_thick_line_on_grid(grid, x1, y1, x2, y2, thickness_px)
     return grid
 
-
+def segments_to_occupancy_cropped(segments, crop_x, crop_y, crop_w, crop_h, thickness_px):
+    grid = [[0 for _ in range(crop_w)] for _ in range(crop_h)]
+    for (x1, y1, x2, y2) in segments:
+        # shift into cropped frame
+        draw_thick_line_on_grid(grid,
+                                x1 - crop_x, y1 - crop_y,
+                                x2 - crop_x, y2 - crop_y,
+                                thickness_px)
+    return grid
 # ----------------------------
 # Occupancy -> Rectangles (for Gazebo wall boxes)
 # Simple greedy rectangle merging:
@@ -289,7 +312,142 @@ def write_world_sdf(path, rects_px, canvas_w, canvas_h, resolution_m_per_px,
     with open(path, "w", encoding="utf-8") as f:
         f.write(sdf)
 
+def write_world_sdf_from_segments(path, segments_px, canvas_w, canvas_h, resolution_m_per_px,
+                                 wall_thickness_px, wall_height_m=DEFAULT_WALL_HEIGHT_M):
+    map_w_m = canvas_w * resolution_m_per_px
+    map_h_m = canvas_h * resolution_m_per_px
+    thickness_m = max(0.02, wall_thickness_px * resolution_m_per_px)
 
+    def px_to_world(px, py):
+        x_m = (px - canvas_w / 2.0) * resolution_m_per_px
+        y_m = (canvas_h / 2.0 - py) * resolution_m_per_px
+        return x_m, y_m
+
+    models_xml = []
+    for i, (x1, y1, x2, y2) in enumerate(segments_px):
+        wx1, wy1 = px_to_world(x1, y1)
+        wx2, wy2 = px_to_world(x2, y2)
+
+        cx = (wx1 + wx2) / 2.0
+        cy = (wy1 + wy2) / 2.0
+        length = math.hypot(wx2 - wx1, wy2 - wy1)
+        if length < 1e-6:
+            continue
+
+        yaw = math.atan2((wy2 - wy1), (wx2 - wx1))
+        sx = max(0.02, length)
+        sy = thickness_m
+        sz = wall_height_m
+        cz = wall_height_m / 2.0
+
+        models_xml.append(f"""
+    <model name="wall_{i}">
+      <static>true</static>
+      <pose>{cx:.6f} {cy:.6f} {cz:.6f} 0 0 {yaw:.6f}</pose>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>{sx:.6f} {sy:.6f} {sz:.6f}</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>{sx:.6f} {sy:.6f} {sz:.6f}</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0 0 0 1</ambient>
+            <diffuse>0 0 0 1</diffuse>
+            <specular>0 0 0 1</specular>
+          </material>
+        </visual>
+      </link>
+    </model>
+""")
+
+    sdf = f"""<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="maze_world">
+    <physics type="ode">
+      <real_time_update_rate>1000.0</real_time_update_rate>
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1</real_time_factor>
+      <ode>
+        <solver>
+          <type>quick</type>
+          <iters>150</iters>
+          <precon_iters>0</precon_iters>
+          <sor>1.400000</sor>
+          <use_dynamic_moi_rescaling>1</use_dynamic_moi_rescaling>
+        </solver>
+        <constraints>
+          <cfm>0.00001</cfm>
+          <erp>0.2</erp>
+          <contact_max_correcting_vel>2000.000000</contact_max_correcting_vel>
+          <contact_surface_layer>0.01000</contact_surface_layer>
+        </constraints>
+      </ode>
+    </physics>
+        <plugin
+      filename="gz-sim-physics-system"
+      name="gz::sim::systems::Physics">
+    </plugin>
+    <plugin
+      filename="gz-sim-user-commands-system"
+      name="gz::sim::systems::UserCommands">
+    </plugin>
+    <plugin
+      filename="gz-sim-scene-broadcaster-system"
+      name="gz::sim::systems::SceneBroadcaster">
+    </plugin>
+    <plugin
+      filename="gz-sim-sensors-system"
+      name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin
+      filename="gz-sim-imu-system"
+      name="gz::sim::systems::Imu">
+    </plugin>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>{map_w_m:.6f} {map_h_m:.6f}</size>
+            </plane>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>{map_w_m:.6f} {map_h_m:.6f}</size>
+            </plane>
+          </geometry>
+        <material>
+            <ambient>1 1 1 1</ambient>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0 0 0 1</specular>
+            <emissive>0.5 0.5 0.5 1</emissive>
+         </material>
+        </visual>
+      </link>
+    </model>
+
+    {''.join(models_xml)}
+
+  </world>
+</sdf>
+"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(sdf)
 # ----------------------------
 # Tkinter App
 # ----------------------------
@@ -353,6 +511,11 @@ class MazeEditorApp:
         self.wh_entry = tk.Entry(bottom, width=6)
         self.wh_entry.insert(0, str(self.wall_height_m))
         self.wh_entry.pack(side="left")
+
+        tk.Label(bottom, text="Target map max (m):").pack(side="left", padx=6)
+        self.target_entry = tk.Entry(bottom, width=6)
+        self.target_entry.insert(0, "10")   # default: 10m
+        self.target_entry.pack(side="left")
 
         tk.Label(self.root, textvariable=self.status, anchor="w").pack(fill="x", padx=10, pady=(0, 10))
 
@@ -491,7 +654,26 @@ class MazeEditorApp:
                          int(round(s["x2"])), int(round(s["y2"]))))
 
         # occupancy
-        occ = segments_to_occupancy(segs, self.canvas_w, self.canvas_h, self.wall_thickness)
+        # occ = segments_to_occupancy(segs, self.canvas_w, self.canvas_h, self.wall_thickness)
+        crop_x, crop_y, crop_w, crop_h = compute_crop_bbox(segs, self.canvas_w, self.canvas_h, margin_px=60)
+        # read UI settings
+        try:
+            target_max_m = float(self.target_entry.get().strip())
+            self.wall_thickness = int(float(self.th_entry.get().strip()))
+            self.wall_height_m = float(self.wh_entry.get().strip())
+        except Exception:
+            messagebox.showerror("Invalid settings", "Check target map size / thickness / height.")
+            return
+
+        if target_max_m <= 0:
+            messagebox.showerror("Invalid target size", "Target map max (m) must be > 0.")
+            return
+
+        # auto-scale resolution so cropped map fits in target_max_m meters
+        self.resolution = target_max_m / max(crop_w, crop_h)
+        self.res_entry.delete(0, tk.END)
+        self.res_entry.insert(0, f"{self.resolution:.6f}")
+        occ = segments_to_occupancy_cropped(segs, crop_x, crop_y, crop_w, crop_h, self.wall_thickness)
 
         # write map files
         pgm_path = os.path.join(out_dir, "map.pgm")
@@ -500,16 +682,44 @@ class MazeEditorApp:
 
         write_pgm(pgm_path, occ)
 
-        # YAML origin: bottom-left of image in meters, with world centered at (0,0)
-        # If you want map center at world origin, bottom-left = (-W/2, -H/2)
-        origin_x = -(self.canvas_w * self.resolution) / 2.0
-        origin_y = -(self.canvas_h * self.resolution) / 2.0
+        # YAML origin must shift because you cropped.
+        # Keep world centered at (0,0) like before:
+        full_origin_x = -(self.canvas_w * self.resolution) / 2.0
+        full_origin_y = -(self.canvas_h * self.resolution) / 2.0
+
+        # Crop bottom-left in meters:
+        # crop_x shifts +x, crop_y shifts down in image => -y in world, so origin_y increases by crop_y*res? careful:
+        # In map.yaml, origin is bottom-left of the IMAGE.
+        # When you crop, new image bottom-left corresponds to old image bottom-left shifted by (crop_x, crop_y).
+        # In meters, origin_x increases by crop_x*res; origin_y increases by ( (canvas_h - (crop_y+crop_h)) )*res change? That's messy.
+
+        # Easiest consistent method:
+        # Define map.yaml origin such that image pixel (0,0) top-left corresponds to world:
+        #   x = (px - W/2)*res
+        #   y = (H/2 - py)*res
+        # For nav2 origin, we need bottom-left (px=0, py=H-1).
+        # So:
+        #   origin_x = (-W/2)*res
+        #   origin_y = (H/2 - (H-1))*res ≈ (-H/2 + 1)*res
+        # We'll ignore the +1 pixel detail.
+
+        # For cropped image with dimensions crop_w x crop_h and top-left offset (crop_x, crop_y) in full canvas:
+        origin_x = ((crop_x - self.canvas_w/2.0) * self.resolution)
+        origin_y = ((self.canvas_h/2.0 - (crop_y + crop_h)) * self.resolution)
         write_yaml(yaml_path, "map.pgm", self.resolution, (origin_x, origin_y))
 
+        
         # world walls
         rects = occupancy_to_rects(occ)
-        write_world_sdf(world_path, rects, self.canvas_w, self.canvas_h, self.resolution, self.wall_height_m)
-
+        # write_world_sdf(world_path, rects, self.canvas_w, self.canvas_h, self.resolution, self.wall_height_m)
+        write_world_sdf_from_segments(
+            world_path,
+            segs,
+            self.canvas_w, self.canvas_h,
+            self.resolution,
+            self.wall_thickness,
+            self.wall_height_m
+        )
         messagebox.showinfo(
             "Export complete",
             f"Saved:\n  {pgm_path}\n  {yaml_path}\n  {world_path}\n\n"
